@@ -4,13 +4,14 @@ import hashlib
 import base64
 import threading
 import logging
-from collections import defaultdict, deque
 
 import requests
 from flask import Flask, request, abort
 from dotenv import load_dotenv
 
 load_dotenv()  # reads variables from the .env file in this folder
+
+import memory  # noqa: E402  (must come after load_dotenv so DATABASE_URL is read)
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("linebot")
@@ -39,10 +40,12 @@ def load_system_prompt() -> str:
 
 
 SYSTEM_PROMPT = load_system_prompt()
-MAX_HISTORY = 20  # messages (user + assistant) remembered per chat
+MAX_HISTORY = 20  # recent messages (user + assistant) sent to Grok each turn
+NOTES_EVERY = 6  # refresh long-term notes after this many new messages
+NOTES_MAX_WORDS = 150
 
 app = Flask(__name__)
-history = defaultdict(lambda: deque(maxlen=MAX_HISTORY))
+memory.init_db()
 
 
 def verify_signature(body: bytes, signature: str) -> bool:
@@ -52,11 +55,7 @@ def verify_signature(body: bytes, signature: str) -> bool:
     return hmac.compare_digest(expected, signature or "")
 
 
-def ask_grok(chat_id: str, text: str) -> str:
-    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
-    messages += list(history[chat_id])
-    messages.append({"role": "user", "content": text})
-
+def grok_chat(messages: list) -> str:
     resp = requests.post(
         "https://api.x.ai/v1/chat/completions",
         headers={"Authorization": f"Bearer {XAI_KEY}"},
@@ -64,11 +63,58 @@ def ask_grok(chat_id: str, text: str) -> str:
         timeout=90,
     )
     resp.raise_for_status()
-    answer = resp.json()["choices"][0]["message"]["content"].strip()
+    return resp.json()["choices"][0]["message"]["content"].strip()
 
-    history[chat_id].append({"role": "user", "content": text})
-    history[chat_id].append({"role": "assistant", "content": answer})
+
+def ask_grok(chat_id: str, text: str) -> str:
+    system = SYSTEM_PROMPT
+    try:
+        notes = memory.get_notes(chat_id)
+        recent = memory.get_history(chat_id, MAX_HISTORY)
+    except Exception:
+        log.exception("Memory read failed; continuing without memory")
+        notes, recent = "", []
+
+    if notes:
+        system += (
+            "\n\nWhat you remember about this user from earlier chats "
+            "(use naturally, don't recite it):\n" + notes
+        )
+
+    messages = [{"role": "system", "content": system}]
+    messages += recent
+    messages.append({"role": "user", "content": text})
+    answer = grok_chat(messages)
+
+    try:
+        since = memory.add_exchange(chat_id, text, answer)
+        if since >= NOTES_EVERY:
+            threading.Thread(target=update_notes, args=(chat_id,), daemon=True).start()
+    except Exception:
+        log.exception("Memory write failed")
     return answer
+
+
+def update_notes(chat_id: str) -> None:
+    """Ask Grok to fold recent messages into a short list of lasting facts."""
+    try:
+        old = memory.get_notes(chat_id)
+        recent = memory.get_history(chat_id, NOTES_EVERY + 4)
+        transcript = "\n".join(f"{m['role']}: {m['content']}" for m in recent)
+        prompt = (
+            "You maintain short notes about a user for a chat companion.\n"
+            f"Current notes:\n{old or '(none)'}\n\n"
+            f"Latest messages:\n{transcript}\n\n"
+            "Rewrite the notes, adding any new lasting facts (name, interests, goals, "
+            "ongoing situations, preferences, important people). Remove outdated items. "
+            f"Do not store sensitive data such as passwords, ID or card numbers. "
+            f"Max {NOTES_MAX_WORDS} words. Use short bullet lines. Output only the notes."
+        )
+        notes = grok_chat([{"role": "user", "content": prompt}])
+        memory.set_notes(chat_id, notes)
+        log.info("Updated notes for a chat")
+    except Exception:
+        log.exception("Notes update failed")
 
 
 def reply_line(reply_token: str, text: str) -> None:
@@ -95,9 +141,30 @@ def handle_event(event: dict) -> None:
     text = event["message"]["text"].strip()
     token = event["replyToken"]
 
-    if text.lower() in ("/reset", "/clear"):
-        history.pop(chat_id, None)
-        reply_line(token, "Conversation cleared.")
+    cmd = text.lower()
+    if cmd in ("/reset", "/clear"):
+        try:
+            memory.clear_history(chat_id)
+            reply_line(token, "Conversation cleared. I still remember the important stuff about you (use /forget to wipe that too).")
+        except Exception:
+            log.exception("Reset failed")
+            reply_line(token, "Sorry, something went wrong clearing the chat.")
+        return
+    if cmd == "/forget":
+        try:
+            memory.forget_all(chat_id)
+            reply_line(token, "Done, I've forgotten everything about you.")
+        except Exception:
+            log.exception("Forget failed")
+            reply_line(token, "Sorry, something went wrong.")
+        return
+    if cmd == "/memory":
+        try:
+            notes = memory.get_notes(chat_id)
+        except Exception:
+            log.exception("Memory read failed")
+            notes = ""
+        reply_line(token, notes or "I don't have any notes about you yet.")
         return
 
     try:
