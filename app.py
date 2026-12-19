@@ -44,7 +44,7 @@ def load_system_prompt() -> str:
 SYSTEM_PROMPT = load_system_prompt()
 MAX_HISTORY = 20  # recent messages (user + assistant) sent to Grok each turn
 NOTES_EVERY = 6  # refresh long-term notes after this many new messages
-NOTES_MAX_WORDS = 150
+NOTES_MAX_WORDS = 400
 
 app = Flask(__name__)
 memory.init_db()
