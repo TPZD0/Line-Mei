@@ -2,16 +2,18 @@ import os
 import hmac
 import hashlib
 import base64
+import re
 import threading
 import logging
 
 import requests
-from flask import Flask, request, abort
+from flask import Flask, request, abort, send_from_directory
 from dotenv import load_dotenv
 
 load_dotenv()  # reads variables from the .env file in this folder
 
 import memory  # noqa: E402  (must come after load_dotenv so DATABASE_URL is read)
+import voice  # noqa: E402
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("linebot")
@@ -47,6 +49,10 @@ NOTES_MAX_WORDS = 150
 app = Flask(__name__)
 memory.init_db()
 
+# Public https base URL of this app, used to build links to the audio files.
+# Set PUBLIC_BASE_URL in .env; otherwise it is learned from the first webhook request.
+BASE_URL = os.environ.get("PUBLIC_BASE_URL", "").strip().rstrip("/")
+
 
 def verify_signature(body: bytes, signature: str) -> bool:
     """Check that the request really came from LINE."""
@@ -66,8 +72,11 @@ def grok_chat(messages: list) -> str:
     return resp.json()["choices"][0]["message"]["content"].strip()
 
 
-def ask_grok(chat_id: str, text: str) -> str:
+def ask_grok(chat_id: str, text: str, voice_mode: bool = False) -> str:
+    """Returns Grok's raw answer (may contain speech tags when voice_mode is on)."""
     system = SYSTEM_PROMPT
+    if voice_mode:
+        system += voice.VOICE_HINT
     try:
         notes = memory.get_notes(chat_id)
         recent = memory.get_history(chat_id, MAX_HISTORY)
@@ -87,7 +96,7 @@ def ask_grok(chat_id: str, text: str) -> str:
     answer = grok_chat(messages)
 
     try:
-        since = memory.add_exchange(chat_id, text, answer)
+        since = memory.add_exchange(chat_id, text, voice.strip_tags(answer))
         if since >= NOTES_EVERY:
             threading.Thread(target=update_notes, args=(chat_id,), daemon=True).start()
     except Exception:
@@ -117,18 +126,22 @@ def update_notes(chat_id: str) -> None:
         log.exception("Notes update failed")
 
 
-def reply_line(reply_token: str, text: str) -> None:
+def reply_line(reply_token: str, text: str, audio: tuple[str, int] | None = None) -> None:
+    messages = [{"type": "text", "text": text[:5000]}]  # LINE limits a text message to 5000 chars
+    if audio and BASE_URL:
+        name, duration_ms = audio
+        messages.append({
+            "type": "audio",
+            "originalContentUrl": f"{BASE_URL}/audio/{name}",
+            "duration": duration_ms,
+        })
     resp = requests.post(
         "https://api.line.me/v2/bot/message/reply",
         headers={
             "Authorization": f"Bearer {LINE_TOKEN}",
             "Content-Type": "application/json",
         },
-        json={
-            "replyToken": reply_token,
-            # LINE limits a text message to 5000 characters
-            "messages": [{"type": "text", "text": text[:5000]}],
-        },
+        json={"replyToken": reply_token, "messages": messages},
         timeout=15,
     )
     if resp.status_code != 200:
@@ -167,13 +180,61 @@ def handle_event(event: dict) -> None:
         reply_line(token, notes or "I don't have any notes about you yet.")
         return
 
+    if cmd.startswith("/voice"):
+        handle_voice_command(chat_id, token, cmd)
+        return
+
     try:
-        answer = ask_grok(chat_id, text)
+        voice_on, voice_id = memory.get_voice_settings(chat_id)
+    except Exception:
+        log.exception("Settings read failed")
+        voice_on, voice_id = False, ""
+    voice_on = voice_on and bool(BASE_URL)
+
+    try:
+        answer = ask_grok(chat_id, text, voice_mode=voice_on)
     except Exception:
         log.exception("Grok request failed")
-        answer = "Sorry, I couldn't get a response from the AI right now. Please try again."
+        reply_line(token, "Sorry, I couldn't get a response from the AI right now. Please try again.")
+        return
 
-    reply_line(token, answer)
+    clip = None
+    if voice_on:
+        try:
+            clip = voice.make_voice(answer, voice_id or None)
+        except Exception:
+            log.exception("Voice generation failed; sending text only")
+    reply_line(token, voice.strip_tags(answer), clip)
+
+
+def handle_voice_command(chat_id: str, token: str, cmd: str) -> None:
+    arg = cmd[len("/voice"):].strip()
+    try:
+        if arg == "on":
+            if not BASE_URL:
+                reply_line(token, "Voice isn't set up yet (the server has no public URL). Set PUBLIC_BASE_URL.")
+                return
+            memory.set_voice_on(chat_id, True)
+            reply_line(token, "Voice replies are on. I'll send you a voice message with each reply. /voice off to stop.")
+        elif arg == "off":
+            memory.set_voice_on(chat_id, False)
+            reply_line(token, "Voice replies are off.")
+        elif arg == "list":
+            ids = voice.list_voices()
+            reply_line(token, "Voices: " + ", ".join(ids) if ids else "Couldn't get the voice list.")
+        elif arg and re.fullmatch(r"[a-z0-9_\-]{1,40}", arg):
+            memory.set_voice_id(chat_id, arg)
+            reply_line(token, f"Voice set to '{arg}' and voice replies are on. If you hear nothing, check /voice list.")
+        else:
+            on, vid = memory.get_voice_settings(chat_id)
+            reply_line(
+                token,
+                f"Voice replies: {'on' if on else 'off'} (voice: {vid or voice.DEFAULT_VOICE}).\n"
+                "/voice on, /voice off, /voice list, or /voice <name> to pick a voice.",
+            )
+    except Exception:
+        log.exception("Voice command failed")
+        reply_line(token, "Sorry, something went wrong with the voice settings.")
 
 
 @app.post("/callback")
@@ -181,6 +242,11 @@ def callback():
     body = request.get_data()
     if not verify_signature(body, request.headers.get("X-Line-Signature")):
         abort(400)
+
+    global BASE_URL
+    if not BASE_URL:
+        # Behind a proxy (Render etc.) the app sees http, but LINE needs https.
+        BASE_URL = request.url_root.rstrip("/").replace("http://", "https://", 1)
 
     payload = request.get_json(silent=True) or {}
     for event in payload.get("events", []):
@@ -190,6 +256,13 @@ def callback():
             threading.Thread(target=handle_event, args=(event,), daemon=True).start()
 
     return "OK", 200
+
+
+@app.get("/audio/<name>")
+def audio(name):
+    if not voice.AUDIO_NAME.match(name):
+        abort(404)
+    return send_from_directory(voice.AUDIO_DIR, name, mimetype="audio/mp4")
 
 
 @app.get("/")

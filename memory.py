@@ -63,6 +63,13 @@ def init_db() -> None:
             since_update INTEGER NOT NULL DEFAULT 0
         )"""
     )
+    _run(
+        """CREATE TABLE IF NOT EXISTS settings (
+            chat_id TEXT PRIMARY KEY,
+            voice_on INTEGER NOT NULL DEFAULT 0,
+            voice_id TEXT NOT NULL DEFAULT ''
+        )"""
+    )
     log.info("Memory database ready (%s)", "postgres" if USE_PG else "sqlite")
 
 
@@ -107,3 +114,20 @@ def clear_history(chat_id: str) -> None:
 def forget_all(chat_id: str) -> None:
     clear_history(chat_id)
     _run("DELETE FROM notes WHERE chat_id = ?", (chat_id,))
+    _run("DELETE FROM settings WHERE chat_id = ?", (chat_id,))
+
+
+def get_voice_settings(chat_id: str) -> tuple[bool, str]:
+    """Returns (voice replies on?, chosen voice id or '' for the default)."""
+    row = _run("SELECT voice_on, voice_id FROM settings WHERE chat_id = ?", (chat_id,), fetch="one")
+    return (bool(row[0]), row[1]) if row else (False, "")
+
+
+def set_voice_on(chat_id: str, on: bool) -> None:
+    _run("INSERT INTO settings (chat_id) VALUES (?) ON CONFLICT (chat_id) DO NOTHING", (chat_id,))
+    _run("UPDATE settings SET voice_on = ? WHERE chat_id = ?", (1 if on else 0, chat_id))
+
+
+def set_voice_id(chat_id: str, voice_id: str) -> None:
+    _run("INSERT INTO settings (chat_id) VALUES (?) ON CONFLICT (chat_id) DO NOTHING", (chat_id,))
+    _run("UPDATE settings SET voice_id = ?, voice_on = 1 WHERE chat_id = ?", (voice_id, chat_id))
