@@ -18,11 +18,27 @@ log = logging.getLogger("linebot")
 LINE_SECRET = os.environ["LINE_CHANNEL_SECRET"]
 LINE_TOKEN = os.environ["LINE_CHANNEL_ACCESS_TOKEN"]
 XAI_KEY = os.environ["XAI_API_KEY"]
-XAI_MODEL = os.environ.get("XAI_MODEL", "grok-3-mini")  # check docs.x.ai for current model names
-SYSTEM_PROMPT = os.environ.get(
-    "SYSTEM_PROMPT",
-    "You are a friendly, helpful assistant chatting with someone on LINE. Keep replies concise.",
-)
+XAI_MODEL = os.environ.get("XAI_MODEL", "grok-4.20-0309-non-reasoning")  # check docs.x.ai for current model names
+DEFAULT_PROMPT = "You are a friendly, helpful assistant chatting with someone on LINE. Keep replies concise."
+
+
+def load_system_prompt() -> str:
+    """Persona priority: SYSTEM_PROMPT env var > persona.txt file > default."""
+    env_prompt = os.environ.get("SYSTEM_PROMPT")
+    if env_prompt:
+        return env_prompt
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "persona.txt")
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read().strip()
+            if text:
+                return text
+    except FileNotFoundError:
+        pass
+    return DEFAULT_PROMPT
+
+
+SYSTEM_PROMPT = load_system_prompt()
 MAX_HISTORY = 20  # messages (user + assistant) remembered per chat
 
 app = Flask(__name__)
