@@ -44,7 +44,7 @@ def load_system_prompt() -> str:
 SYSTEM_PROMPT = load_system_prompt()
 MAX_HISTORY = 20  # recent messages (user + assistant) sent to Grok each turn
 NOTES_EVERY = 6  # refresh long-term notes after this many new messages
-NOTES_MAX_WORDS = 400
+NOTES_MAX_WORDS = 150
 
 app = Flask(__name__)
 memory.init_db()
@@ -170,6 +170,9 @@ def handle_event(event: dict) -> None:
         except Exception:
             log.exception("Forget failed")
             reply_line(token, "Sorry, something went wrong.")
+        return
+    if cmd == "/myid":
+        reply_line(token, f"Your chat ID:\n{chat_id}")
         return
     if cmd == "/memory":
         try:
