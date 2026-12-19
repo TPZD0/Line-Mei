@@ -4,9 +4,9 @@ A LINE chatbot powered by xAI's Grok. Send a message to the bot on LINE and it r
 
 ## Features
 
-- Replies to LINE text messages using the xAI chat completions API (default model `grok-3-mini`)
-- Per-chat memory of the last 20 messages (works in 1:1 chats, groups and rooms)
-- `/reset` or `/clear` wipes the current chat's history
+- Replies to LINE text messages using the xAI chat completions API (default model `grok-4.20-0309-non-reasoning`)
+- Persistent memory that survives restarts: chat history plus short long-term notes about each user, stored in Postgres (Supabase) or local SQLite
+- Works in 1:1 chats, groups and rooms
 - Verifies the `X-Line-Signature` header so only genuine LINE requests are processed
 - Handles Grok calls in a background thread so LINE gets a fast `200 OK`
 - Friendly error message if Grok is unavailable
@@ -16,6 +16,9 @@ A LINE chatbot powered by xAI's Grok. Send a message to the bot on LINE and it r
 
 | File | Purpose |
 |---|---|
+| `persona.txt` | The bot's personality (system prompt), edit freely |
+| `seed_notes.py` | Loads starter notes (from `taro_notes.txt`) into the bot's memory for one chat |
+| `memory.py` | Database layer for history and notes (Postgres or SQLite) |
 | `app.py` | Flask app: `/callback` webhook for LINE and `/` health check |
 | `test_send.py` | Sends a test message via LINE (broadcast or push to one user) |
 | `requirements.txt` | Python dependencies (`flask`, `requests`, `python-dotenv`, `gunicorn`) |
@@ -49,9 +52,10 @@ LINE_CHANNEL_ACCESS_TOKEN=your_line_channel_access_token
 XAI_API_KEY=your_xai_api_key
 
 # Optional
-# XAI_MODEL=grok-3-mini
+# XAI_MODEL=grok-4.20-0309-non-reasoning
 # SYSTEM_PROMPT=You are a friendly, helpful assistant chatting with someone on LINE. Keep replies concise.
 # PORT=8000
+# DATABASE_URL=postgresql://...   # Supabase connection string; without it a local memory.db SQLite file is used
 ```
 
 | Variable | Required | Description |
@@ -59,8 +63,9 @@ XAI_API_KEY=your_xai_api_key
 | `LINE_CHANNEL_SECRET` | Yes | Channel secret, used to verify webhook signatures |
 | `LINE_CHANNEL_ACCESS_TOKEN` | Yes | Long-lived channel access token, used to send replies |
 | `XAI_API_KEY` | Yes | xAI API key |
-| `XAI_MODEL` | No | Grok model name (default `grok-3-mini`; see [docs.x.ai](https://docs.x.ai)) |
-| `SYSTEM_PROMPT` | No | The bot's personality and instructions |
+| `XAI_MODEL` | No | Grok model name (default `grok-4.20-0309-non-reasoning`; see [docs.x.ai](https://docs.x.ai)) |
+| `SYSTEM_PROMPT` | No | Bot personality. Overrides `persona.txt` if set |
+| `DATABASE_URL` | Recommended in production | Postgres connection string. Use Supabase's **Session pooler** string (Render can't use the IPv6-only direct one). Without it, a local `memory.db` is used and is wiped on Render redeploys |
 | `PORT` | No | Port for local runs (default `8000`) |
 
 ### 4. Run
@@ -77,7 +82,7 @@ In production:
 gunicorn app:app
 ```
 
-Note that chat history is stored in memory. If you run several gunicorn workers, each has its own history, so use a single worker (`gunicorn -w 1 --threads 4 app:app`) for consistent memory.
+Memory lives in the database, so multiple workers are fine.
 
 ### 5. Connect LINE
 
@@ -102,12 +107,19 @@ Just chat with the bot. Commands:
 
 | Command | Effect |
 |---|---|
-| `/reset` or `/clear` | Clears the conversation memory for that chat |
+| `/reset` or `/clear` | Clears recent conversation history (keeps long-term notes) |
+| `/memory` | Shows what the bot remembers about you |
+| `/forget` | Deletes history and notes for that chat |
+| `/myid` | Shows your LINE chat ID (used by `seed_notes.py`) |
+
+### How memory works
+
+Each reply sends the persona, the saved notes about the user, and the last 20 messages to Grok. Every 6 new messages the bot makes an extra Grok call to update the notes (max about 150 words). Up to 200 messages per chat are stored.
 
 ## Limitations (current version)
 
 - Text messages only; stickers, images and other message types are ignored
-- History is in memory only and is lost on restart
+- Notes are written by the AI and may occasionally be wrong; users can check them with `/memory`
 - Replies are truncated at LINE's 5000-character limit
 
 ## Roadmap
